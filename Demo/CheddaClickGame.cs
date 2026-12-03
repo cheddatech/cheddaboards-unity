@@ -613,8 +613,8 @@ public class CheddaClickGame : MonoBehaviour
                 int rank     = CheddaBoards.SafeInt(d.ContainsKey("rank")   ? d["rank"]   : 0);
                 int s        = CheddaBoards.SafeInt(d.ContainsKey("score")  ? d["score"]  : 0);
                 int streak   = CheddaBoards.SafeInt(d.ContainsKey("streak") ? d["streak"] : 0);
-                string nick  = d.ContainsKey("nickname") && d["nickname"] != null
-                             ? d["nickname"].ToString() : "";
+                // Display name when the player has one, otherwise their nickname.
+                string nick  = CheddaBoards.GetEntryName(d);
                 if (string.IsNullOrEmpty(nick)) nick = "Guest";   // unnamed players render as Guest
                 lines.Add($"{rank}. {nick} - {s} (x{streak})");
             }

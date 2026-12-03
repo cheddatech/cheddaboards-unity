@@ -1,4 +1,4 @@
-// CheddaBoards.cs v2.5.0
+// CheddaBoards.cs v2.6.2
 // CheddaBoards integration for Unity
 // https://github.com/cheddatech/CheddaBoards-Unity
 // https://cheddaboards.com
@@ -9,6 +9,55 @@
 //   Player authenticates on their phone at cheddaboards.com/link
 // - Score submissions, play sessions, achievements: all via HTTP API
 //
+// v2.6.2 (minor bump: adds public API, no behaviour changes for games that
+//   don't use it). Parity with the Godot 4 SDK v2.6.2; covers its 2.6.0,
+//   2.6.1 and 2.6.2 in one step.
+//   - Cloud saves (early access). A player with a linked account (Google /
+//     Apple sign-in) can keep their game save on CheddaBoards and pick it up
+//     on another device. Guests are not included: their save already lives
+//     on their device, and every cloud call fails fast for them. Cloud saves
+//     are switched on per developer for now and are planned to open to all
+//     games; email info@cheddaboards.com to get them. Once a developer has
+//     them they are on for all of that developer's games. For a game without
+//     them, ListCloudSaves() fails with "not enabled".
+//   - New SaveCloud(slot, data, summary, isPublic), LoadCloud(slot),
+//     ListCloudSaves() and DeleteCloudSave(slot), with OnCloudSaved,
+//     OnCloudLoaded, OnCloudSavesListed, OnCloudSaveDeleted,
+//     OnCloudSaveFailed and OnCloudLoadFailed. data is text (JSON from
+//     JsonUtility or any serialiser), or a Dictionary<string, object> /
+//     List<object> that the SDK writes as JSON. It is sent gzipped when
+//     smaller and comes back as the same text. Saves are shared with the
+//     Godot SDKs: a save written by one loads in the others.
+//   - Two devices: every save carries the version this device last loaded or
+//     saved. If the cloud copy has moved on, nothing is overwritten and
+//     OnCloudConflict(slot, localMeta, cloudMeta) fires. Answer it with
+//     ResolveCloudConflict(slot, keepLocal). HasCloudConflict(slot) and
+//     IsCloudNewer(slot) let a game check before it asks the player.
+//   - Saving often is fine: the SDK sends one write at a time, waits out the
+//     game's minimum gap between writes, and only sends the newest data.
+//   - Public slots: SaveCloud(..., isPublic: true) makes a slot readable by
+//     anyone, and LoadPublicSave(nickname, slot) reads another player's
+//     (fires OnPublicSaveLoaded). Works signed in or not.
+//   - Helpers: CloudSavesAvailable(), GetCloudSaveMeta(slot),
+//     GetCloudLimits(), CloudDataAsDictionary(data), CloudDataAsList(data).
+//   - Logout() forgets which cloud versions this device has seen (the next
+//     sign-in may be a different account). An expired session keeps them.
+//   - Display names are standard. They used to need "International names"
+//     turned on per game in the dashboard; that switch is gone. Every player
+//     can set a display name, in any language, in every game. A board entry
+//     carries "displayName" only when the player has set one;
+//     GetEntryName(entry) returns it, or the nickname otherwise, so it is
+//     the one call a leaderboard row needs.
+//   - New GetShownName(): the signed-in player's display name if they have
+//     one, otherwise their nickname. Use it wherever you show "who am I".
+//   - InternationalNames is kept so existing games compile and run
+//     unchanged, but it is now always true. You no longer need GetGameInfo()
+//     before showing a display name box. Fonts are still yours to supply
+//     (TMP fallback font).
+//   - JSON written by the SDK now escapes every control character and
+//     handles arrays, typed lists and typed dictionaries, so any save data
+//     round-trips. DebugStatus() prints the real SDK version (it said
+//     v2.2.1).
 // v2.5.0 (minor bump: adds public API and changes one behaviour, see 2.4.0
 //   below). Parity with the Godot 4 SDK v2.5.0, including its 2.4.0 changes,
 //   which never shipped as a separate Unity release.
@@ -237,7 +286,7 @@ namespace CheddaTech
     public class CheddaBoards : MonoBehaviour
     {
         /// <summary>SDK version. Keep in sync with the header changelog.</summary>
-        public const string VERSION = "2.5.0";
+        public const string VERSION = "2.6.2";
 
         // ============================================================
         // SINGLETON
@@ -338,8 +387,30 @@ namespace CheddaTech
 
         // --- HTTP API ---
         public event Action<string, string> OnRequestFailed;
-        /// <summary>v2.5.0: GET /game answered (also sets InternationalNames).</summary>
+        /// <summary>v2.5.0: GET /game answered.</summary>
         public event Action<Dictionary<string, object>> OnGameInfoLoaded;
+
+        // --- Cloud Saves (v2.6.0) ---
+        // meta: slot, version, updatedAtMs (long), summary, public, bytes.
+        /// <summary>A save reached the cloud: (slot, meta).</summary>
+        public event Action<int, Dictionary<string, object>> OnCloudSaved;
+        /// <summary>LoadCloud() answered: (slot, data, meta). data is the text you
+        /// saved; null (with an empty meta) when the slot is empty.</summary>
+        public event Action<int, string, Dictionary<string, object>> OnCloudLoaded;
+        /// <summary>ListCloudSaves() answered: (saves, limits). saves is a list of
+        /// meta dictionaries; limits has maxSlots, maxBytes, minWriteGapSecs,
+        /// publicAllowed, readOnly.</summary>
+        public event Action<List<object>, Dictionary<string, object>> OnCloudSavesListed;
+        /// <summary>The cloud copy changed since this device last saw it, so the
+        /// save was NOT written: (slot, localMeta, cloudMeta). Answer with
+        /// ResolveCloudConflict(slot, keepLocal).</summary>
+        public event Action<int, Dictionary<string, object>, Dictionary<string, object>> OnCloudConflict;
+        public event Action<int, string> OnCloudSaveFailed;
+        /// <summary>(slot, reason). slot is -1 when ListCloudSaves() failed.</summary>
+        public event Action<int, string> OnCloudLoadFailed;
+        public event Action<int> OnCloudSaveDeleted;
+        /// <summary>LoadPublicSave() answered: (nickname, slot, data, meta).</summary>
+        public event Action<string, int, string, Dictionary<string, object>> OnPublicSaveLoaded;
 
         // --- Play Sessions (Time Validation) ---
         public event Action<string> OnPlaySessionStarted;
@@ -383,9 +454,10 @@ namespace CheddaTech
         // The Inspector default before 2.4.0. Treated as "not set" so the key's game wins.
         private const string LEGACY_DEFAULT_GAME_ID = "cheddaclick-v2";
 
-        /// <summary>v2.5.0: true when this game has "International names" turned on in
-        /// the dashboard. Filled by GetGameInfo(); false until then.</summary>
-        public bool InternationalNames { get; private set; } = false;
+        /// <summary>Always true since v2.6.1: display names are standard in every
+        /// game, and the per-game "International names" switch is gone. Kept so
+        /// games written against 2.5.0 compile and run unchanged.</summary>
+        public bool InternationalNames { get; private set; } = true;
 
         private string _playerId = "";
         private string _sessionToken = "";       // For OAuth session-based auth
@@ -1273,7 +1345,8 @@ namespace CheddaTech
                 case "game_stats":
                     if (data != null)
                     {
-                        InternationalNames = data.ContainsKey("internationalNames") && data["internationalNames"] is bool on && on;
+                        // InternationalNames stays true: display names are standard and
+                        // the API no longer has a per-game switch to report.
                         OnGameInfoLoaded?.Invoke(data);
                     }
                     Log($"API response: {DictToJson(data)}");
@@ -1578,7 +1651,7 @@ namespace CheddaTech
             }
 
             _nickname = nickname;
-            // v2.5.0: only present when the game has International names on.
+            // Only present when the player has set one.
             _displayName = GetString(profile, "displayName", "");
             OnProfileLoaded?.Invoke(nickname, score, streak, achievements, playCount);
         }
@@ -1634,6 +1707,23 @@ namespace CheddaTech
                 if (int.TryParse(s, out int parsed)) return parsed;
                 if (float.TryParse(s, out float fparsed)) return (int)fparsed;
                 return 0;
+            }
+            return 0;
+        }
+
+        /// <summary>Like SafeInt, for values past the int range (timestamps in ms).</summary>
+        public static long SafeLong(object value)
+        {
+            if (value == null) return 0;
+            if (value is long l) return l;
+            if (value is int i) return i;
+            if (value is double d) return (long)d;
+            if (value is float f) return (long)f;
+            if (value is string s)
+            {
+                if (long.TryParse(s, out long parsed)) return parsed;
+                if (double.TryParse(s, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double dparsed)) return (long)dparsed;
             }
             return 0;
         }
@@ -1989,6 +2079,7 @@ namespace CheddaTech
             _displayName = "";
             _cachedProfile.Clear();
             ClearSavedSession();
+            CloudReset(false);   // same player, same device: keep the versions seen
             OnSessionExpired?.Invoke();
             OnLogoutSuccess?.Invoke();
         }
@@ -2087,6 +2178,7 @@ namespace CheddaTech
             _sessionToken = "";
             ClearSavedSession();
             CancelDeviceCode();
+            CloudReset(true);    // the next sign-in may be a different account
             if (freshDeviceId)
                 ResetDeviceId();
             OnLogoutSuccess?.Invoke();
@@ -2200,10 +2292,10 @@ namespace CheddaTech
         // ============================================================
         // PUBLIC API - DISPLAY NAMES (v2.5.0)
         // ============================================================
-        // A display name is an optional second name in any language. It only
-        // works in games with "International names" turned on in the dashboard,
-        // and only shows on boards there. Your fonts need the characters players
-        // type: add a dynamic TMP font asset made from e.g. Noto Sans CJK to
+        // A display name is an optional second name in any language, next to the
+        // nickname. Standard in every game since v2.6.1 (no dashboard switch).
+        // Your fonts need the characters players type: add a dynamic TMP font
+        // asset made from e.g. Noto Sans CJK to
         // Project Settings > TextMesh Pro > Settings > Fallback Font Assets.
         //
         //   cb.OnDisplayNameChanged += dn => nameLabel.text = dn;
@@ -2252,13 +2344,19 @@ namespace CheddaTech
         /// <summary>Remove the player's display name; they show as their nickname again.</summary>
         public void ClearDisplayName() => SetDisplayName("");
 
-        /// <summary>The player's own display name, "" if none (or the game has
-        /// International names off). Filled by the profile and by OnDisplayNameChanged.</summary>
+        /// <summary>The player's own display name, "" if none. Filled by the
+        /// profile and by OnDisplayNameChanged.</summary>
         public string GetDisplayName() => _displayName;
+
+        /// <summary>v2.6.2: the name to show for the signed-in player: their display
+        /// name if they have one, otherwise their nickname ("" for an unnamed
+        /// guest). Use it wherever you show "who am I".</summary>
+        public string GetShownName() => !string.IsNullOrEmpty(_displayName) ? _displayName : GetNickname();
 
         /// <summary>The name to show for a board entry (from OnScoreboardLoaded,
         /// OnArchivedScoreboardLoaded or OnLeaderboardLoaded): the display name when
-        /// the entry has one, otherwise the nickname. "" means an unnamed guest.</summary>
+        /// the entry has one, otherwise the nickname. "" means an unnamed guest.
+        /// An entry only carries "displayName" when the player has set one.</summary>
         public static string GetEntryName(Dictionary<string, object> entry)
         {
             string dn = GetString(entry, "displayName", "");
@@ -3097,6 +3195,937 @@ namespace CheddaTech
         public void HealthCheck() => MakeHttpRequest("/health", "GET", new Dictionary<string, object>(), "health");
 
         // ============================================================
+        // PUBLIC API - CLOUD SAVES (v2.6.0)
+        // ============================================================
+        // Per-player game saves kept on CheddaBoards, for players with a linked
+        // account (Google / Apple sign-in). A guest's save already lives on their
+        // device, so every call here fails fast for guests: check
+        // CloudSavesAvailable() before showing any cloud UI.
+        //
+        // Cloud saves are early access: switched on per developer for now
+        // (email info@cheddaboards.com). For a game without them,
+        // ListCloudSaves() fails with "not enabled".
+        //
+        //   cb.SaveCloud(0, JsonUtility.ToJson(mySave), "Day 34 · Level 12");
+        //   cb.OnCloudLoaded += (slot, data, meta) => {
+        //       if (data != null) mySave = JsonUtility.FromJson<MySave>(data);
+        //   };
+        //   cb.LoadCloud(0);
+        //
+        // data is text: JSON from JsonUtility (or any serialiser), or a
+        // Dictionary<string, object> / List<object>, which the SDK writes as
+        // JSON for you. It is sent gzipped when that makes it smaller and comes
+        // back as the same text. Saves are shared with the Godot SDKs.
+        //
+        // Two devices: every save carries the version this device last loaded or
+        // saved. If the cloud copy has moved on, nothing is overwritten and
+        // OnCloudConflict(slot, localMeta, cloudMeta) fires. Show both summaries,
+        // then call ResolveCloudConflict(slot, keepLocal).
+        //
+        // Saving often is fine: the SDK sends one write at a time, waits out the
+        // game's minimum gap between writes, and only ever sends the newest data
+        // for a slot. Call SaveCloud() whenever your game saves locally.
+
+        /// <summary>Highest slot number the API accepts. A game's own limit
+        /// (GetCloudLimits()["maxSlots"]) is usually lower.</summary>
+        public const int CLOUD_MAX_SLOT = 7;
+        private const string CLOUD_KNOWN_PREF_KEY = "cheddaboards_cloud_known";
+        // A save can't unpack to more than this. Guards LoadPublicSave(), which
+        // reads data another player uploaded.
+        private const int CLOUD_MAX_UNPACKED = 16 * 1024 * 1024;
+
+        private class CloudPayload
+        {
+            public string data;       // base64
+            public string summary;
+            public bool isPublic;
+            public int bytes;
+            public int expected = -1; // -1: use the version this device knows
+        }
+
+        private class CloudConflictState
+        {
+            public CloudPayload payload;
+            public Dictionary<string, object> cloud;
+        }
+
+        // slot -> meta this device last loaded/saved (persisted in PlayerPrefs)
+        private Dictionary<int, Dictionary<string, object>> _cloudKnown = new Dictionary<int, Dictionary<string, object>>();
+        private string _cloudKnownGame = null;   // game ID _cloudKnown was read for
+        // slot -> meta from the last ListCloudSaves()
+        private Dictionary<int, Dictionary<string, object>> _cloudListed = new Dictionary<int, Dictionary<string, object>>();
+        private Dictionary<string, object> _cloudLimits = new Dictionary<string, object>();
+        // slot -> newest payload waiting to be sent
+        private SortedDictionary<int, CloudPayload> _cloudPending = new SortedDictionary<int, CloudPayload>();
+        private Dictionary<int, CloudConflictState> _cloudConflicts = new Dictionary<int, CloudConflictState>();
+        private bool _cloudWriting = false;
+        private double _cloudNextWriteAt = 0;
+        private bool _cloudTimerArmed = false;
+        // Bumped on logout / session expiry. A cloud response that started under an
+        // older value belongs to the previous sign-in and is dropped.
+        private int _cloudEpoch = 0;
+
+        /// <summary>True when the current player can use cloud saves at all (linked
+        /// account). Whether this GAME has cloud saves is only known after a call:
+        /// ListCloudSaves() fails with "not enabled" if it doesn't.</summary>
+        public bool CloudSavesAvailable() => HasAccount();
+
+        /// <summary>Save text to a slot (0-based). Fires OnCloudSaved(slot, meta), or
+        /// OnCloudConflict / OnCloudSaveFailed. Safe to call as often as you like.
+        /// summary is a short label for your save-slot UI ("Day 34 · Level 12").
+        /// isPublic lets anyone read the slot with LoadPublicSave().</summary>
+        public void SaveCloud(int slot, string data, string summary = "", bool isPublic = false)
+        {
+            string problem = CloudPrecheck(slot);
+            if (problem == "" && string.IsNullOrEmpty(data))
+                problem = "Nothing to save: data is empty";
+            if (problem != "")
+            {
+                CloudDefer(() => OnCloudSaveFailed?.Invoke(slot, problem));
+                return;
+            }
+
+            byte[] bytes = CloudEncode(data);
+            int maxBytes = SafeInt(_cloudLimits.ContainsKey("maxBytes") ? _cloudLimits["maxBytes"] : 0);
+            if (maxBytes > 0 && bytes.Length > maxBytes)
+            {
+                string tooBig = $"Save too large: {bytes.Length} bytes, limit {maxBytes}";
+                CloudDefer(() => OnCloudSaveFailed?.Invoke(slot, tooBig));
+                return;
+            }
+
+            var payload = new CloudPayload
+            {
+                data = Convert.ToBase64String(bytes),
+                summary = summary ?? "",
+                isPublic = isPublic,
+                bytes = bytes.Length
+            };
+
+            // An unanswered conflict on this slot: don't keep re-sending (it would
+            // conflict again). Hold the newest data so "keep local" sends that.
+            if (_cloudConflicts.TryGetValue(slot, out CloudConflictState conflict))
+            {
+                conflict.payload = payload;
+                Log($"Cloud save for slot {slot} held: conflict not resolved yet");
+                return;
+            }
+
+            _cloudPending[slot] = payload;
+            CloudPump();
+        }
+
+        /// <summary>Save a Dictionary to a slot. It is written as JSON, so it loads
+        /// in any CheddaBoards SDK. Read it back with CloudDataAsDictionary(data).</summary>
+        public void SaveCloud(int slot, Dictionary<string, object> data, string summary = "", bool isPublic = false)
+        {
+            SaveCloud(slot, data == null ? "" : DictToJson(data), summary, isPublic);
+        }
+
+        /// <summary>Save a List to a slot. It is written as JSON. Read it back with
+        /// CloudDataAsList(data).</summary>
+        public void SaveCloud(int slot, List<object> data, string summary = "", bool isPublic = false)
+        {
+            SaveCloud(slot, data == null ? "" : ValueToJson(data), summary, isPublic);
+        }
+
+        /// <summary>Load a slot. Fires OnCloudLoaded(slot, data, meta). An empty slot
+        /// gives data = null and an empty meta. Loading also settles a conflict on
+        /// that slot in the cloud copy's favour.</summary>
+        public void LoadCloud(int slot)
+        {
+            string problem = CloudPrecheck(slot);
+            if (problem != "")
+            {
+                CloudDefer(() => OnCloudLoadFailed?.Invoke(slot, problem));
+                return;
+            }
+
+            StartCoroutine(CloudRequest("GET", "/saves/" + slot, null, true, (ok, code, res, retry) =>
+            {
+                if (code == 404)
+                {
+                    CloudForget(slot);
+                    OnCloudLoaded?.Invoke(slot, null, new Dictionary<string, object>());
+                    return;
+                }
+                if (!ok || code != 200)
+                {
+                    OnCloudLoadFailed?.Invoke(slot, CloudFailReason(ok, code, res));
+                    return;
+                }
+                var d = res.ContainsKey("data") ? res["data"] as Dictionary<string, object> : null;
+                string value = CloudDecode(GetString(d, "data", ""));
+                if (value == null)
+                {
+                    OnCloudLoadFailed?.Invoke(slot, "Could not read the cloud save");
+                    return;
+                }
+                var meta = CloudMeta(d);
+                _cloudPending.Remove(slot);
+                _cloudConflicts.Remove(slot);
+                CloudRemember(slot, meta);
+                OnCloudLoaded?.Invoke(slot, value, meta);
+            }));
+        }
+
+        /// <summary>List this player's slots (no save data) and the game's limits.
+        /// Fires OnCloudSavesListed(saves, limits); on failure OnCloudLoadFailed
+        /// with slot -1. Use IsCloudNewer(slot) afterwards.</summary>
+        public void ListCloudSaves()
+        {
+            string problem = CloudPrecheck(0);
+            if (problem != "")
+            {
+                CloudDefer(() => OnCloudLoadFailed?.Invoke(-1, problem));
+                return;
+            }
+
+            StartCoroutine(CloudRequest("GET", "/saves", null, true, (ok, code, res, retry) =>
+            {
+                if (!ok || code != 200)
+                {
+                    OnCloudLoadFailed?.Invoke(-1, CloudFailReason(ok, code, res));
+                    return;
+                }
+                var d = res.ContainsKey("data") ? res["data"] as Dictionary<string, object> : null;
+                var limits = d != null && d.ContainsKey("limits") ? d["limits"] as Dictionary<string, object> : null;
+                _cloudLimits = limits != null ? new Dictionary<string, object>(limits) : new Dictionary<string, object>();
+                _cloudListed.Clear();
+                var saves = new List<object>();
+                foreach (object raw in GetList(d, "saves"))
+                {
+                    var meta = CloudMeta(raw);
+                    if (meta.Count == 0) continue;
+                    _cloudListed[SafeInt(meta["slot"])] = meta;
+                    saves.Add(meta);
+                }
+                OnCloudSavesListed?.Invoke(saves, new Dictionary<string, object>(_cloudLimits));
+            }));
+        }
+
+        /// <summary>Delete a slot in the cloud. Fires OnCloudSaveDeleted(slot).</summary>
+        public void DeleteCloudSave(int slot)
+        {
+            string problem = CloudPrecheck(slot);
+            if (problem != "")
+            {
+                CloudDefer(() => OnCloudSaveFailed?.Invoke(slot, problem));
+                return;
+            }
+            _cloudPending.Remove(slot);
+            _cloudConflicts.Remove(slot);
+
+            StartCoroutine(CloudRequest("DELETE", "/saves/" + slot, null, true, (ok, code, res, retry) =>
+            {
+                if (!ok || code != 200)
+                {
+                    OnCloudSaveFailed?.Invoke(slot, CloudFailReason(ok, code, res));
+                    return;
+                }
+                CloudForget(slot);
+                _cloudListed.Remove(slot);
+                OnCloudSaveDeleted?.Invoke(slot);
+            }));
+        }
+
+        /// <summary>Load another player's PUBLIC slot by nickname (visiting). Works
+        /// for any player, signed in or not. Fires
+        /// OnPublicSaveLoaded(nickname, slot, data, meta) or OnCloudLoadFailed(slot, reason).</summary>
+        public void LoadPublicSave(string nickname, int slot, string forGameId = "")
+        {
+            string gid = !string.IsNullOrEmpty(forGameId) ? forGameId : gameId;
+            if (string.IsNullOrEmpty(gid) || string.IsNullOrEmpty(nickname) || slot < 0 || slot > CLOUD_MAX_SLOT)
+            {
+                CloudDefer(() => OnCloudLoadFailed?.Invoke(slot, "Missing game ID, nickname or slot"));
+                return;
+            }
+
+            string path = $"/games/{Uri.EscapeDataString(gid)}/saves/public/{Uri.EscapeDataString(nickname)}/{slot}";
+            StartCoroutine(CloudRequest("GET", path, null, false, (ok, code, res, retry) =>
+            {
+                if (!ok || code != 200)
+                {
+                    OnCloudLoadFailed?.Invoke(slot, CloudFailReason(ok, code, res));
+                    return;
+                }
+                var d = res.ContainsKey("data") ? res["data"] as Dictionary<string, object> : null;
+                string value = CloudDecode(GetString(d, "data", ""));
+                if (value == null)
+                {
+                    OnCloudLoadFailed?.Invoke(slot, "Could not read the public save");
+                    return;
+                }
+                OnPublicSaveLoaded?.Invoke(nickname, slot, value, CloudMeta(d));
+            }));
+        }
+
+        /// <summary>Answer an OnCloudConflict. keepLocal = true overwrites the cloud
+        /// copy with this device's newest save; false loads the cloud copy
+        /// (OnCloudLoaded fires).</summary>
+        public void ResolveCloudConflict(int slot, bool keepLocal)
+        {
+            if (!_cloudConflicts.TryGetValue(slot, out CloudConflictState conflict))
+                return;
+            _cloudConflicts.Remove(slot);
+            if (!keepLocal)
+            {
+                LoadCloud(slot);
+                return;
+            }
+            conflict.payload.expected = SafeInt(conflict.cloud.ContainsKey("version") ? conflict.cloud["version"] : 0);
+            _cloudPending[slot] = conflict.payload;
+            CloudPump();
+        }
+
+        /// <summary>True while an OnCloudConflict for this slot is waiting for
+        /// ResolveCloudConflict().</summary>
+        public bool HasCloudConflict(int slot) => _cloudConflicts.ContainsKey(slot);
+
+        /// <summary>After ListCloudSaves(): is the cloud copy of this slot one this
+        /// device hasn't seen (saved from another device, or this is a new device)?</summary>
+        public bool IsCloudNewer(int slot)
+        {
+            if (!_cloudListed.TryGetValue(slot, out Dictionary<string, object> listed))
+                return false;
+            return SafeInt(listed["version"]) != CloudKnownVersion(slot);
+        }
+
+        /// <summary>What this device last loaded or saved for a slot: slot, version,
+        /// updatedAtMs (long), summary, public, bytes. Empty if nothing yet.</summary>
+        public Dictionary<string, object> GetCloudSaveMeta(int slot)
+        {
+            CloudLoadKnown();
+            return _cloudKnown.TryGetValue(slot, out Dictionary<string, object> meta)
+                ? new Dictionary<string, object>(meta)
+                : new Dictionary<string, object>();
+        }
+
+        /// <summary>The game's limits from the last ListCloudSaves(): maxSlots,
+        /// maxBytes, minWriteGapSecs, publicAllowed, readOnly. Empty before the
+        /// first list.</summary>
+        public Dictionary<string, object> GetCloudLimits() => new Dictionary<string, object>(_cloudLimits);
+
+        /// <summary>Reads save text as a Dictionary: for saves made from a
+        /// Dictionary here, or from a Dictionary in a Godot game. Null if the
+        /// text isn't a JSON object.</summary>
+        public static Dictionary<string, object> CloudDataAsDictionary(string data)
+        {
+            if (string.IsNullOrEmpty(data) || data.TrimStart().StartsWith("{") == false) return null;
+            return ParseJson(data) as Dictionary<string, object>;
+        }
+
+        /// <summary>Reads save text as a List. Null if the text isn't a JSON array.</summary>
+        public static List<object> CloudDataAsList(string data)
+        {
+            if (string.IsNullOrEmpty(data) || data.TrimStart().StartsWith("[") == false) return null;
+            return ParseJson(data) as List<object>;
+        }
+
+        // ---- cloud save internals ----
+
+        private string CloudPrecheck(int slot)
+        {
+            if (slot < 0 || slot > CLOUD_MAX_SLOT)
+                return $"Invalid slot: use 0 to {CLOUD_MAX_SLOT}";
+            if (string.IsNullOrEmpty(gameId))
+                return "Game ID not set";
+            if (!HasAccount())
+                return "Cloud saves need a linked account";
+            return "";
+        }
+
+        // Failures found before any request go out a frame later, like the ones
+        // that come back from the server, so a handler added right after the call
+        // still hears them.
+        private void CloudDefer(Action action)
+        {
+            StartCoroutine(CloudDeferRoutine(action));
+        }
+
+        private IEnumerator CloudDeferRoutine(Action action)
+        {
+            yield return null;
+            action();
+        }
+
+        private int CloudKnownVersion(int slot)
+        {
+            CloudLoadKnown();
+            return _cloudKnown.TryGetValue(slot, out Dictionary<string, object> meta) && meta.ContainsKey("version")
+                ? SafeInt(meta["version"]) : 0;
+        }
+
+        /// <summary>One write at a time, never inside the game's write gap, newest data only.</summary>
+        private void CloudPump()
+        {
+            if (_cloudWriting || _cloudPending.Count == 0)
+                return;
+
+            double now = Time.realtimeSinceStartupAsDouble;
+            if (now < _cloudNextWriteAt)
+            {
+                CloudArmTimer((float)(_cloudNextWriteAt - now) + 0.05f);
+                return;
+            }
+
+            int slot = -1;
+            foreach (int key in _cloudPending.Keys) { slot = key; break; }   // lowest slot first
+            CloudPayload payload = _cloudPending[slot];
+            _cloudPending.Remove(slot);
+
+            int expected = payload.expected >= 0 ? payload.expected : CloudKnownVersion(slot);
+            var body = new Dictionary<string, object>
+            {
+                { "data", payload.data },
+                { "expectedVersion", expected },
+                { "summary", payload.summary },
+                { "public", payload.isPublic }
+            };
+
+            _cloudWriting = true;
+            Log($"Cloud save slot {slot}: {payload.bytes} bytes, expecting version {expected}");
+            StartCoroutine(CloudRequest("PUT", "/saves/" + slot, body, true, (ok, code, res, retry) =>
+            {
+                _cloudWriting = false;
+                int gapSecs = SafeInt(_cloudLimits.ContainsKey("minWriteGapSecs") ? _cloudLimits["minWriteGapSecs"] : 0);
+                if (ok && code == 200)
+                {
+                    var meta = CloudMeta(res.ContainsKey("data") ? res["data"] : null);
+                    if (meta.Count > 0) CloudRemember(slot, meta);
+                    _cloudNextWriteAt = Time.realtimeSinceStartupAsDouble + gapSecs;
+                    OnCloudSaved?.Invoke(slot, meta);
+                }
+                else if (ok && code == 409)
+                {
+                    var cloud = CloudMeta(res.ContainsKey("cloud") ? res["cloud"] : null);
+                    // Newer data may have arrived while this was in flight.
+                    CloudPayload newest = _cloudPending.TryGetValue(slot, out CloudPayload queued) ? queued : payload;
+                    _cloudPending.Remove(slot);
+                    newest.expected = -1;
+                    _cloudConflicts[slot] = new CloudConflictState { payload = newest, cloud = cloud };
+                    var local = GetCloudSaveMeta(slot);
+                    local["summary"] = newest.summary;
+                    OnCloudConflict?.Invoke(slot, local, new Dictionary<string, object>(cloud));
+                }
+                else if (ok && code == 429)
+                {
+                    // Too soon: keep the data and go again after the wait. Browsers
+                    // hide Retry-After from WebGL builds, so fall back to the
+                    // game's write gap.
+                    if (!_cloudPending.ContainsKey(slot))
+                        _cloudPending[slot] = payload;
+                    int wait = retry > 0 ? retry : (gapSecs > 0 ? gapSecs : 3);
+                    _cloudNextWriteAt = Time.realtimeSinceStartupAsDouble + wait;
+                    Log($"Cloud save slot {slot}: server asked to wait {wait}s");
+                }
+                else
+                {
+                    OnCloudSaveFailed?.Invoke(slot, CloudFailReason(ok, code, res));
+                }
+                CloudPump();
+            }));
+        }
+
+        private void CloudArmTimer(float seconds)
+        {
+            if (_cloudTimerArmed) return;
+            _cloudTimerArmed = true;
+            StartCoroutine(CloudTimer(Mathf.Max(seconds, 0.05f)));
+        }
+
+        private IEnumerator CloudTimer(float seconds)
+        {
+            // Real time, so saves still go out while the game is paused (timeScale 0).
+            yield return new WaitForSecondsRealtime(seconds);
+            _cloudTimerArmed = false;
+            CloudPump();
+        }
+
+        /// <summary>Own request per call, outside the main queue: a cloud 403 ("not
+        /// enabled for this game") must not be read as a dead session the way the
+        /// main handler reads 403s. onDone(ok, httpCode, json, retryAfterSecs);
+        /// ok means the server answered, whatever the status code.</summary>
+        private IEnumerator CloudRequest(string method, string path, Dictionary<string, object> body, bool withAuth,
+                                         Action<bool, long, Dictionary<string, object>, int> onDone)
+        {
+            int epoch = _cloudEpoch;
+            string url = API_BASE_URL + path;
+
+            UnityWebRequest request;
+            if (method == "PUT")
+            {
+                request = new UnityWebRequest(url, "PUT");
+                request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(DictToJson(body)));
+                request.downloadHandler = new DownloadHandlerBuffer();
+            }
+            else if (method == "DELETE")
+            {
+                request = UnityWebRequest.Delete(url);
+                request.downloadHandler = new DownloadHandlerBuffer();
+            }
+            else
+            {
+                request = UnityWebRequest.Get(url);
+            }
+            request.timeout = 30;
+
+            if (withAuth)
+            {
+                foreach (var header in BuildHeaders("cloud_save"))
+                    request.SetRequestHeader(header.Key, header.Value);
+            }
+
+            yield return request.SendWebRequest();
+
+            bool ok = request.result == UnityWebRequest.Result.Success
+                   || request.result == UnityWebRequest.Result.ProtocolError;
+            long code = request.responseCode;
+            string text = request.downloadHandler?.text ?? "";
+            string retryHeader = ok ? request.GetResponseHeader("Retry-After") : null;
+            request.Dispose();
+
+            // Signed out (or the session died) while this was in flight: the answer
+            // belongs to the previous sign-in.
+            if (withAuth && epoch != _cloudEpoch)
+            {
+                Log($"Ignoring cloud save response for {path}: the player signed out");
+                yield break;
+            }
+
+            var parsed = (ok ? ParseJson(text) as Dictionary<string, object> : null) ?? new Dictionary<string, object>();
+            int retry = 0;
+            if (!string.IsNullOrEmpty(retryHeader))
+                int.TryParse(retryHeader.Trim(), out retry);
+
+            // Only a 401 means the session itself is dead.
+            if (code == 401 && withAuth && !string.IsNullOrEmpty(_sessionToken))
+                ExpireSession();
+
+            onDone(ok, code, parsed, retry);
+        }
+
+        private static string CloudFailReason(bool ok, long code, Dictionary<string, object> res)
+        {
+            if (!ok) return "Network error";
+            return GetString(res, "error", $"HTTP {code}");
+        }
+
+        /// <summary>Clean meta for games: ints, a long for updatedAtMs, a bool.</summary>
+        private static Dictionary<string, object> CloudMeta(object raw)
+        {
+            var d = raw as Dictionary<string, object>;
+            if (d == null) return new Dictionary<string, object>();
+            return new Dictionary<string, object>
+            {
+                { "slot", SafeInt(d.ContainsKey("slot") ? d["slot"] : 0) },
+                { "version", SafeInt(d.ContainsKey("version") ? d["version"] : 0) },
+                { "updatedAtMs", SafeLong(d.ContainsKey("updatedAtMs") ? d["updatedAtMs"] : 0) },
+                { "summary", GetString(d, "summary", "") },
+                { "public", d.ContainsKey("public") && d["public"] is bool pub && pub },
+                { "bytes", SafeInt(d.ContainsKey("bytes") ? d["bytes"] : 0) }
+            };
+        }
+
+        /// <summary>UTF-8 text, gzipped when that is smaller (same format as the Godot SDKs).</summary>
+        private static byte[] CloudEncode(string text)
+        {
+            byte[] raw = new UTF8Encoding(false).GetBytes(text);
+            try
+            {
+                using (var packed = new System.IO.MemoryStream())
+                {
+                    using (var gz = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionLevel.Optimal, true))
+                        gz.Write(raw, 0, raw.Length);
+                    if (packed.Length > 0 && packed.Length < raw.Length)
+                        return packed.ToArray();
+                }
+            }
+            catch (Exception e)
+            {
+                // No gzip on this platform: plain text is a valid save too.
+                Debug.LogWarning("[CheddaBoards] Cloud save sent uncompressed: " + e.Message);
+            }
+            return raw;
+        }
+
+        /// <summary>The save text, or null if the bytes can't be read at all.</summary>
+        private static string CloudDecode(string b64)
+        {
+            if (string.IsNullOrEmpty(b64)) return null;
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(b64); }
+            catch (FormatException) { return null; }
+
+            if (bytes.Length >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b)
+            {
+                bytes = CloudGunzip(bytes);
+                if (bytes == null || bytes.Length == 0) return null;
+            }
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        private static byte[] CloudGunzip(byte[] packed)
+        {
+            try
+            {
+                using (var input = new System.IO.MemoryStream(packed))
+                using (var gz = new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress))
+                using (var output = new System.IO.MemoryStream())
+                {
+                    var buffer = new byte[8192];
+                    int n;
+                    while ((n = gz.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        output.Write(buffer, 0, n);
+                        if (output.Length > CLOUD_MAX_UNPACKED) return null;
+                    }
+                    if (output.Length > 0) return output.ToArray();
+                }
+            }
+            catch (Exception)
+            {
+                // Fall through to the built-in reader below.
+            }
+
+            // Platforms where System.IO.Compression isn't available still have to
+            // read saves written (gzipped) on other devices.
+            try { return CloudInflate.Gunzip(packed, CLOUD_MAX_UNPACKED); }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>Small gzip reader (RFC 1951 / 1952) used only when the platform's
+        /// own GZipStream fails. Throws on bad data.</summary>
+        private sealed class CloudInflate
+        {
+            private static readonly short[] LEN_BASE = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+            private static readonly short[] LEN_EXTRA = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+            private static readonly short[] DIST_BASE = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+            private static readonly short[] DIST_EXTRA = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+            private static readonly byte[] CODE_ORDER = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+
+            private sealed class Huffman
+            {
+                public readonly short[] count = new short[16];
+                public readonly short[] symbol;
+                public Huffman(int symbols) { symbol = new short[symbols]; }
+            }
+
+            private readonly byte[] _in;
+            private int _pos;
+            private int _bitBuf;
+            private int _bitCount;
+            private byte[] _out = new byte[4096];
+            private int _outLen;
+            private readonly int _maxOut;
+
+            private CloudInflate(byte[] input, int start, int maxOut)
+            {
+                _in = input;
+                _pos = start;
+                _maxOut = maxOut;
+            }
+
+            public static byte[] Gunzip(byte[] gz, int maxOut)
+            {
+                if (gz == null || gz.Length < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 8)
+                    throw new FormatException("not gzip");
+                int flags = gz[3];
+                int pos = 10;
+                if ((flags & 4) != 0)   // extra field
+                {
+                    if (pos + 2 > gz.Length) throw new FormatException("bad gzip header");
+                    pos += 2 + (gz[pos] | (gz[pos + 1] << 8));
+                }
+                if ((flags & 8) != 0)   // file name
+                {
+                    while (pos < gz.Length && gz[pos] != 0) pos++;
+                    pos++;
+                }
+                if ((flags & 16) != 0)  // comment
+                {
+                    while (pos < gz.Length && gz[pos] != 0) pos++;
+                    pos++;
+                }
+                if ((flags & 2) != 0) pos += 2;   // header checksum
+                if (pos >= gz.Length) throw new FormatException("bad gzip header");
+
+                var inflate = new CloudInflate(gz, pos, maxOut);
+                inflate.Run();
+                var result = new byte[inflate._outLen];
+                Buffer.BlockCopy(inflate._out, 0, result, 0, inflate._outLen);
+                return result;
+            }
+
+            private void Run()
+            {
+                int last;
+                do
+                {
+                    last = Bits(1);
+                    int type = Bits(2);
+                    if (type == 0) Stored();
+                    else if (type == 1) FixedBlock();
+                    else if (type == 2) DynamicBlock();
+                    else throw new FormatException("bad block type");
+                } while (last == 0);
+            }
+
+            private int Bits(int need)
+            {
+                long value = _bitBuf;
+                while (_bitCount < need)
+                {
+                    if (_pos >= _in.Length) throw new FormatException("out of input");
+                    value |= (long)_in[_pos++] << _bitCount;
+                    _bitCount += 8;
+                }
+                _bitBuf = (int)(value >> need);
+                _bitCount -= need;
+                return (int)(value & ((1L << need) - 1));
+            }
+
+            private void Reserve(int more)
+            {
+                if (_outLen + more > _maxOut) throw new FormatException("output too large");
+                if (_outLen + more <= _out.Length) return;
+                int size = _out.Length;
+                while (size < _outLen + more) size *= 2;
+                Array.Resize(ref _out, size);
+            }
+
+            private void Stored()
+            {
+                _bitBuf = 0;
+                _bitCount = 0;
+                if (_pos + 4 > _in.Length) throw new FormatException("out of input");
+                int len = _in[_pos] | (_in[_pos + 1] << 8);
+                int inverse = _in[_pos + 2] | (_in[_pos + 3] << 8);
+                _pos += 4;
+                if (len != (~inverse & 0xffff)) throw new FormatException("bad stored block");
+                if (_pos + len > _in.Length) throw new FormatException("out of input");
+                Reserve(len);
+                Buffer.BlockCopy(_in, _pos, _out, _outLen, len);
+                _pos += len;
+                _outLen += len;
+            }
+
+            private int Decode(Huffman h)
+            {
+                int code = 0, first = 0, index = 0;
+                for (int len = 1; len <= 15; len++)
+                {
+                    code |= Bits(1);
+                    int count = h.count[len];
+                    if (code - count < first)
+                        return h.symbol[index + (code - first)];
+                    index += count;
+                    first += count;
+                    first <<= 1;
+                    code <<= 1;
+                }
+                throw new FormatException("bad code");
+            }
+
+            // Returns 0 for a complete code, negative for an over-subscribed one,
+            // positive for an incomplete one.
+            private static int Construct(Huffman h, short[] lengths, int offset, int n)
+            {
+                for (int len = 0; len <= 15; len++) h.count[len] = 0;
+                for (int sym = 0; sym < n; sym++) h.count[lengths[offset + sym]]++;
+                if (h.count[0] == n) return 0;
+
+                int left = 1;
+                for (int len = 1; len <= 15; len++)
+                {
+                    left <<= 1;
+                    left -= h.count[len];
+                    if (left < 0) return left;
+                }
+
+                var offsets = new short[16];
+                for (int len = 1; len < 15; len++)
+                    offsets[len + 1] = (short)(offsets[len] + h.count[len]);
+                for (int sym = 0; sym < n; sym++)
+                    if (lengths[offset + sym] != 0)
+                        h.symbol[offsets[lengths[offset + sym]]++] = (short)sym;
+                return left;
+            }
+
+            private void Codes(Huffman lenCode, Huffman distCode)
+            {
+                while (true)
+                {
+                    int symbol = Decode(lenCode);
+                    if (symbol < 256)
+                    {
+                        Reserve(1);
+                        _out[_outLen++] = (byte)symbol;
+                        continue;
+                    }
+                    if (symbol == 256) return;
+
+                    symbol -= 257;
+                    if (symbol >= 29) throw new FormatException("bad length");
+                    int len = LEN_BASE[symbol] + Bits(LEN_EXTRA[symbol]);
+
+                    symbol = Decode(distCode);
+                    if (symbol >= 30) throw new FormatException("bad distance");
+                    int dist = DIST_BASE[symbol] + Bits(DIST_EXTRA[symbol]);
+                    if (dist > _outLen) throw new FormatException("distance too far back");
+
+                    Reserve(len);
+                    for (int i = 0; i < len; i++)
+                    {
+                        _out[_outLen] = _out[_outLen - dist];
+                        _outLen++;
+                    }
+                }
+            }
+
+            private void FixedBlock()
+            {
+                var lengths = new short[288 + 30];
+                int sym = 0;
+                for (; sym < 144; sym++) lengths[sym] = 8;
+                for (; sym < 256; sym++) lengths[sym] = 9;
+                for (; sym < 280; sym++) lengths[sym] = 7;
+                for (; sym < 288; sym++) lengths[sym] = 8;
+                for (; sym < 288 + 30; sym++) lengths[sym] = 5;
+
+                var lenCode = new Huffman(288);
+                var distCode = new Huffman(30);
+                Construct(lenCode, lengths, 0, 288);
+                Construct(distCode, lengths, 288, 30);
+                Codes(lenCode, distCode);
+            }
+
+            private void DynamicBlock()
+            {
+                int nlen = Bits(5) + 257;
+                int ndist = Bits(5) + 1;
+                int ncode = Bits(4) + 4;
+                if (nlen > 286 || ndist > 30) throw new FormatException("bad counts");
+
+                var lengths = new short[286 + 30];
+                int index = 0;
+                for (; index < ncode; index++) lengths[CODE_ORDER[index]] = (short)Bits(3);
+                for (; index < 19; index++) lengths[CODE_ORDER[index]] = 0;
+
+                var lenCode = new Huffman(286);
+                if (Construct(lenCode, lengths, 0, 19) != 0) throw new FormatException("bad code lengths");
+
+                index = 0;
+                while (index < nlen + ndist)
+                {
+                    int symbol = Decode(lenCode);
+                    if (symbol < 16)
+                    {
+                        lengths[index++] = (short)symbol;
+                        continue;
+                    }
+                    int repeatValue = 0;
+                    int repeat;
+                    if (symbol == 16)
+                    {
+                        if (index == 0) throw new FormatException("no previous length");
+                        repeatValue = lengths[index - 1];
+                        repeat = 3 + Bits(2);
+                    }
+                    else if (symbol == 17) repeat = 3 + Bits(3);
+                    else repeat = 11 + Bits(7);
+                    if (index + repeat > nlen + ndist) throw new FormatException("too many lengths");
+                    while (repeat-- > 0) lengths[index++] = (short)repeatValue;
+                }
+
+                if (lengths[256] == 0) throw new FormatException("no end of block");
+
+                lenCode = new Huffman(286);
+                int err = Construct(lenCode, lengths, 0, nlen);
+                if (err != 0 && (err < 0 || nlen != lenCode.count[0] + lenCode.count[1]))
+                    throw new FormatException("bad literal code");
+
+                var distCode = new Huffman(30);
+                err = Construct(distCode, lengths, nlen, ndist);
+                if (err != 0 && (err < 0 || ndist != distCode.count[0] + distCode.count[1]))
+                    throw new FormatException("bad distance code");
+
+                Codes(lenCode, distCode);
+            }
+        }
+
+        private void CloudLoadKnown()
+        {
+            if (_cloudKnownGame == gameId)
+                return;
+            _cloudKnown.Clear();
+            _cloudKnownGame = gameId;
+
+            var all = ParseJson(PlayerPrefs.GetString(CLOUD_KNOWN_PREF_KEY, "")) as Dictionary<string, object>;
+            if (all == null || !all.ContainsKey(gameId)) return;
+            var forGame = all[gameId] as Dictionary<string, object>;
+            if (forGame == null) return;
+            foreach (var entry in forGame)
+            {
+                if (entry.Key.StartsWith("slot_") && int.TryParse(entry.Key.Substring(5), out int slot)
+                    && entry.Value is Dictionary<string, object>)
+                    _cloudKnown[slot] = CloudMeta(entry.Value);
+            }
+        }
+
+        private void CloudRemember(int slot, Dictionary<string, object> meta)
+        {
+            CloudLoadKnown();
+            _cloudKnown[slot] = meta;
+            CloudStoreKnown();
+        }
+
+        private void CloudForget(int slot)
+        {
+            CloudLoadKnown();
+            if (_cloudKnown.Remove(slot))
+                CloudStoreKnown();
+        }
+
+        // One PlayerPrefs entry: { "<game id>": { "slot_0": meta, ... }, ... }
+        private void CloudStoreKnown()
+        {
+            var all = ParseJson(PlayerPrefs.GetString(CLOUD_KNOWN_PREF_KEY, "")) as Dictionary<string, object>
+                      ?? new Dictionary<string, object>();
+            var forGame = new Dictionary<string, object>();
+            foreach (var entry in _cloudKnown)
+                forGame["slot_" + entry.Key] = entry.Value;
+            if (forGame.Count > 0) all[gameId] = forGame;
+            else all.Remove(gameId);
+            PlayerPrefs.SetString(CLOUD_KNOWN_PREF_KEY, DictToJson(all));
+            PlayerPrefs.Save();
+        }
+
+        /// <summary>forgetVersions = true on an explicit logout (the next sign-in may
+        /// be a different account, so its saves must look new to this device). A
+        /// session that merely expired keeps them: same player, same device.</summary>
+        private void CloudReset(bool forgetVersions)
+        {
+            _cloudEpoch++;
+            _cloudPending.Clear();
+            _cloudConflicts.Clear();
+            _cloudListed.Clear();
+            _cloudLimits = new Dictionary<string, object>();
+            _cloudWriting = false;
+            _cloudNextWriteAt = 0;
+            if (forgetVersions)
+            {
+                _cloudKnown.Clear();
+                _cloudKnownGame = null;
+                if (PlayerPrefs.HasKey(CLOUD_KNOWN_PREF_KEY))
+                {
+                    PlayerPrefs.DeleteKey(CLOUD_KNOWN_PREF_KEY);
+                    PlayerPrefs.Save();
+                }
+            }
+        }
+
+        // ============================================================
         // DEBUG
         // ============================================================
 
@@ -3104,7 +4133,7 @@ namespace CheddaTech
         {
             Debug.Log("");
             Debug.Log("╔══════════════════════════════════════════════╗");
-            Debug.Log("║        CheddaBoards Debug Status v2.2.1      ║");
+            Debug.Log($"║ {("       CheddaBoards Debug Status v" + VERSION).PadRight(45)}║");
             Debug.Log("╠══════════════════════════════════════════════╣");
             Debug.Log($"║ Configuration                                ║");
             Debug.Log($"║  - Platform:         {Application.platform.ToString().PadRight(24)}║");
@@ -3122,7 +4151,7 @@ namespace CheddaTech
             Debug.Log($"║ Profile                                      ║");
             Debug.Log($"║  - Nickname:         {GetNickname().PadRight(24)}║");
             Debug.Log($"║  - Display Name:     {GetDisplayName().PadRight(24)}║");
-            Debug.Log($"║  - Intl Names:       {InternationalNames.ToString().PadRight(24)}║");
+            Debug.Log($"║  - Shown Name:       {GetShownName().PadRight(24)}║");
             Debug.Log($"║  - High Score:       {GetHighScore().ToString().PadRight(24)}║");
             Debug.Log($"║  - Best Streak:      {GetBestStreak().ToString().PadRight(24)}║");
             Debug.Log($"║  - Play Count:       {GetPlayCount().ToString().PadRight(24)}║");
@@ -3135,6 +4164,8 @@ namespace CheddaTech
             Debug.Log($"║  - Play Session:     {HasPlaySession().ToString().PadRight(24)}║");
             Debug.Log($"║  - Device Code:      {(!string.IsNullOrEmpty(_deviceUserCode) ? RedactCode(_deviceUserCode) : "none").PadRight(24)}║");
             Debug.Log($"║  - DC Polling:       {_isPollingDeviceCode.ToString().PadRight(24)}║");
+            Debug.Log($"║  - Cloud Saves:      {(CloudSavesAvailable() ? "linked account" : "needs linked account").PadRight(24)}║");
+            Debug.Log($"║  - Cloud Queue:      {(_cloudPending.Count + (_cloudWriting ? 1 : 0)).ToString().PadRight(24)}║");
             Debug.Log("╚══════════════════════════════════════════════╝");
             Debug.Log("");
         }
@@ -3363,9 +4394,17 @@ namespace CheddaTech
             if (value is bool b) return b ? "true" : "false";
             if (value is int i) return i.ToString();
             if (value is long l) return l.ToString();
-            if (value is float f) return f.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            if (value is double d) return d.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            // JSON has no NaN or Infinity. "R" keeps every digit, so numbers in a
+            // cloud save come back exactly as they went in.
+            if (value is float f)
+                return float.IsNaN(f) || float.IsInfinity(f) ? "null" : f.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+            if (value is double d)
+                return double.IsNaN(d) || double.IsInfinity(d) ? "null" : d.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
             if (value is string s) return $"\"{EscapeJsonString(s)}\"";
+            if (value is char ch) return $"\"{EscapeJsonString(ch.ToString())}\"";
+            if (value is short || value is ushort || value is byte || value is sbyte
+                || value is uint || value is ulong || value is decimal)
+                return Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
             if (value is Dictionary<string, object> dict) return DictToJson(dict);
             if (value is List<string> strList)
             {
@@ -3389,6 +4428,35 @@ namespace CheddaTech
                 sb.Append("]");
                 return sb.ToString();
             }
+            // Typed dictionaries (Dictionary<string, int>...) and any other list or
+            // array (int[], List<float>...), so save data doesn't need boxing first.
+            if (value is IDictionary anyDict)
+            {
+                var sb = new StringBuilder("{");
+                bool firstEntry = true;
+                foreach (DictionaryEntry entry in anyDict)
+                {
+                    if (!firstEntry) sb.Append(",");
+                    firstEntry = false;
+                    sb.Append($"\"{EscapeJsonString(Convert.ToString(entry.Key, System.Globalization.CultureInfo.InvariantCulture))}\":");
+                    sb.Append(ValueToJson(entry.Value));
+                }
+                sb.Append("}");
+                return sb.ToString();
+            }
+            if (value is IEnumerable anyList)
+            {
+                var sb = new StringBuilder("[");
+                bool firstItem = true;
+                foreach (object item in anyList)
+                {
+                    if (!firstItem) sb.Append(",");
+                    firstItem = false;
+                    sb.Append(ValueToJson(item));
+                }
+                sb.Append("]");
+                return sb.ToString();
+            }
             return $"\"{EscapeJsonString(value.ToString())}\"";
         }
 
@@ -3405,7 +4473,13 @@ namespace CheddaTech
                     case '\n': sb.Append("\\n"); break;
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
-                    default: sb.Append(c); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    default:
+                        // Any other control character has to be \uXXXX in JSON.
+                        if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else sb.Append(c);
+                        break;
                 }
             }
             return sb.ToString();

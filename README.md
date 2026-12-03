@@ -11,7 +11,7 @@ Drop-in C# SDK for [CheddaBoards](https://cheddaboards.com) — permanent, serve
 [![Website](https://img.shields.io/badge/website-cheddaboards.com-blue)](https://cheddaboards.com)
 [![Docs](https://img.shields.io/badge/docs-docs.cheddaboards.com-blue)](https://docs.cheddaboards.com)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/version-2.5.0-green)]()
+[![Version](https://img.shields.io/badge/version-2.6.2-green)]()
 [![API uptime](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcheddatech%2Fstatus%2FHEAD%2Fapi%2Fapi%2Fuptime.json&label=API%20uptime)](https://status.cheddatech.com)
 [![Leaderboards uptime](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcheddatech%2Fstatus%2FHEAD%2Fapi%2Fleaderboards-on-chain%2Fuptime.json&label=leaderboards%20uptime)](https://status.cheddatech.com)
 
@@ -19,7 +19,8 @@ Drop-in C# SDK for [CheddaBoards](https://cheddaboards.com) — permanent, serve
 
 ## What's new
 
-- **2.5.0** — International display names: players can have a second name in any language (日本語, 한국어, Ελληνικά, accented Latin...) next to their nickname, in games with **International names** turned on in the dashboard. New `SetDisplayName()`, `ClearDisplayName()`, `GetDisplayName()`, `GetEntryName(entry)` and `InternationalNames`. Also from Godot 2.4.0: the game ID is read from the API key (`SetGameId()` is optional), `Logout(true)` starts a fresh guest, and `LoginAnonymous()` no longer demotes a restored linked player to a guest. See [Display names](#display-names-international).
+- **2.6.2** — **Cloud saves (early access):** a player signed in with Google or Apple can keep their game save on CheddaBoards and pick it up on another device. `SaveCloud()`, `LoadCloud()`, `ListCloudSaves()`, `DeleteCloudSave()`, conflict handling for two devices, and public slots other players can visit. Saves are shared with the Godot SDKs. **Display names are now standard:** every player can set one in every game, with no dashboard switch; `InternationalNames` is always `true`, and new `GetShownName()` gives the name to show for the signed-in player. See [Cloud saves](#cloud-saves-early-access) and [Display names](#display-names).
+- **2.5.0** — International display names: players can have a second name in any language (日本語, 한국어, Ελληνικά, accented Latin...) next to their nickname, in games with **International names** turned on in the dashboard. New `SetDisplayName()`, `ClearDisplayName()`, `GetDisplayName()`, `GetEntryName(entry)` and `InternationalNames`. Also from Godot 2.4.0: the game ID is read from the API key (`SetGameId()` is optional), `Logout(true)` starts a fresh guest, and `LoginAnonymous()` no longer demotes a restored linked player to a guest. See [Display names](#display-names).
 - **2.3.1** — Shared-device fix: switching player with SetPlayerId() now resets the previous player's state and drops their in-flight responses.
 - **2.3.0** — Device-code sign-in now survives an app restart or WebGL reload: the pending code is saved and polling resumes on the same code, so a player who comes back to a reloaded game is still signed in once they approve. `LoginWithDeviceCode()` reuses a pending code instead of minting a new one (pass `true` to force a fresh one); new `HasPendingDeviceCode()`, `GetDeviceVerificationUrl()` and `GetDeviceCodeSecondsRemaining()` for login screens. Also fixed: `GetGameStats()` (was hitting a route that doesn't exist), direct board reads no longer retry a 404 via the proxy, `GetAuthType()` reports the real provider after linking (Apple sign-ins were labelled google), linked accounts are created with the player's chosen nickname, and `OnAccountUpgradeFailed` actually fires. See [CHANGELOG.md](CHANGELOG.md).
 - **2.2.7** — Three fixes on the anonymous-player paths: submits no longer silently overwrite a player's saved nickname with a generated one; batch achievement sync reports the real synced ids instead of a false "0 synced"; and `GetAchievements()` works again (it now reads from the profile — the standalone route it called never existed). Until a new player's profile loads, `GetNickname()` returns "", so show "Guest"; the server assigns a name (e.g. `Player_1248`) on their first submit.
@@ -36,6 +37,8 @@ Full history: [CHANGELOG.md](CHANGELOG.md) and the header comment of `CheddaBoar
 - **Leaderboards** — All Time, Weekly, Daily, Monthly, and custom-interval, with automatic archiving
 - **Category Scoreboards** — Targeted per-level / per-mode boards; submit to one board by ID
 - **Achievements** — Unlock tracking with batch sync support
+- **Cloud Saves** *(early access)* — Game saves that follow a signed-in player across devices
+- **Display Names** — A name in any language next to the nickname, in every game
 - **Multi-Auth** — Anonymous, Google, Apple, Internet Identity via Device Code flow
 - **Play Sessions** — Server-side time validation for anti-cheat
 - **Cross-Game Profiles** — Players keep one identity across all CheddaBoards games
@@ -121,15 +124,15 @@ cb.LoginAnonymous();
 Log in **without** a name unless the player has just chosen one: any name you
 pass becomes the current nickname and is written to the server on the next
 submit, overwriting whatever the player had saved. Leave it empty and returning
-players keep their stored name; brand-new players get a server-assigned name
-(e.g. `Player_1248`) when their first submit creates their profile. Until the
+players keep their stored name; brand-new players get a server-made handle
+(e.g. `SwiftOtter42`) when their first submit creates their profile. Until the
 profile loads, `GetNickname()` returns `""`, so show "Guest" locally. Players can
 pick their own name any time with `ChangeNickname()`.
 
 > **Nickname rules (server-enforced):** 3–16 characters, letters, numbers, and
 > underscores. Anything else is rejected on nickname changes; names supplied at
 > login are sanitized server-side. If a name is already taken, the server
-> assigns a suffixed variant (e.g. `Player_1`). See
+> assigns a suffixed variant (e.g. `Alex_1`). See
 > [Authentication](https://docs.cheddaboards.com/api/authentication).
 
 ### Social Login (Google / Apple / Internet Identity)
@@ -188,23 +191,80 @@ cb.ResetDeviceId(); // just the new device ID part
 
 ---
 
-## Display names (international)
+## Display names
 
-A player can have a display name in any language next to their nickname. The nickname stays the unique ASCII handle (3 to 16 characters); the display name is optional, one per account, not unique, and allows letters from one alphabet (Japanese, Chinese and Korean mixes are fine), digits, `_ - ・` and one space, 2 to 16 characters, no emoji. It only works in games with **International names** turned on in the dashboard.
+A player can have a display name in any language next to their nickname. The nickname stays the unique ASCII handle (3 to 16 characters); the display name is optional, one per account, not unique, and allows letters from one alphabet (Japanese, Chinese and Korean mixes are fine), digits, `_ - ・` and one space, 2 to 16 characters, no emoji. Display names are standard in every game: there is nothing to turn on.
 
 ```csharp
-cb.OnGameInfoLoaded += info => displayNameField.gameObject.SetActive(cb.InternationalNames);
 cb.OnDisplayNameChanged += dn => displayNameField.text = dn;   // "" = cleared
 cb.OnDisplayNameError += why => errorText.text = why;
-cb.GetGameInfo();
 
 cb.SetDisplayName(displayNameField.text);  // "" or ClearDisplayName() removes it
 string mine = cb.GetDisplayName();         // "" if none
+string shown = cb.GetShownName();          // display name if set, otherwise nickname
 ```
 
-Show board rows with `CheddaBoards.GetEntryName(entry)`: the entry's display name when it has one, its nickname otherwise. Showing the nickname smaller beside it helps players tell two "Ana"s apart.
+Use `cb.GetShownName()` wherever you show the signed-in player's own name, and `CheddaBoards.GetEntryName(entry)` for board rows: the entry's display name when it has one, its nickname otherwise. A row only carries `displayName` when that player has set one. Showing the nickname smaller beside it helps players tell two "Ana"s apart.
+
+`cb.InternationalNames` is still there so games written for 2.5.0 compile, but it is always `true` now and you no longer need `GetGameInfo()` before showing a display name box.
 
 **Fonts:** TextMesh Pro only draws characters in its font assets. Make a dynamic TMP font asset from a font that covers the scripts you expect (e.g. Noto Sans CJK, Noto Sans) and add it under **Project Settings → TextMesh Pro → Settings → Fallback Font Assets**. Guide: [Display names](https://docs.cheddaboards.com/concepts/display-names).
+
+---
+
+## Cloud saves (early access)
+
+A player with a linked account (Google or Apple sign-in) can keep their game save on CheddaBoards and pick it up on another device. Guests are not included: their save already lives on their device, and every cloud call fails straight away for them, so check `cb.CloudSavesAvailable()` before showing any cloud UI.
+
+Cloud saves are switched on per developer for now and are planned to open to all games. Email info@cheddaboards.com to get them; once your account has them they are on for all your games. For a game without them, `ListCloudSaves()` fails with "not enabled".
+
+```csharp
+// Save. Call it whenever your game saves locally.
+cb.SaveCloud(0, JsonUtility.ToJson(mySave), "Day 34 · Level 12");
+
+// Load.
+cb.OnCloudLoaded += (slot, data, meta) =>
+{
+    if (data == null) return;                       // empty slot
+    mySave = JsonUtility.FromJson<MySave>(data);
+};
+cb.LoadCloud(0);
+
+// Slots and limits, without the save data.
+cb.OnCloudSavesListed += (saves, limits) =>
+{
+    foreach (Dictionary<string, object> meta in saves)
+        Debug.Log($"slot {meta["slot"]}: {meta["summary"]}");
+};
+cb.ListCloudSaves();
+
+cb.DeleteCloudSave(0);
+```
+
+**The data is text.** Pass JSON from `JsonUtility` or any serialiser and you get the same text back. You can also pass a `Dictionary<string, object>` or `List<object>`; the SDK writes it as JSON, and `CheddaBoards.CloudDataAsDictionary(data)` / `CloudDataAsList(data)` read it back. Saves are sent gzipped when that makes them smaller. The format is shared with the Godot SDKs, so a save written by one loads in the others.
+
+**Meta** is a dictionary with `slot`, `version`, `updatedAtMs` (a `long`, milliseconds since 1970), `summary`, `public` and `bytes`. **Limits** has `maxSlots`, `maxBytes`, `minWriteGapSecs`, `publicAllowed` and `readOnly`. The defaults are 3 slots, 32,768 bytes per save and 10 seconds between writes.
+
+**Saving often is fine.** The SDK sends one write at a time, waits out the game's gap between writes, and only sends the newest data for a slot. Ten `SaveCloud()` calls in a second become one or two requests.
+
+**Two devices.** Every save carries the version this device last loaded or saved. If the cloud copy has moved on (the player saved on another device), nothing is overwritten and `OnCloudConflict` fires instead of `OnCloudSaved`:
+
+```csharp
+cb.OnCloudConflict += (slot, localMeta, cloudMeta) =>
+{
+    // Show both, e.g. localMeta["summary"] vs cloudMeta["summary"], then:
+    cb.ResolveCloudConflict(slot, keepLocal: true);   // overwrite the cloud copy
+    // or keepLocal: false to load the cloud copy (OnCloudLoaded fires)
+};
+```
+
+To ask before the player loses anything, call `ListCloudSaves()` when they sign in and check `cb.IsCloudNewer(slot)`: true means the cloud copy is one this device hasn't seen. `cb.HasCloudConflict(slot)` tells you a conflict is still waiting for an answer.
+
+**Public slots.** `cb.SaveCloud(0, data, "My farm", isPublic: true)` makes a slot readable by anyone, and `cb.LoadPublicSave(nickname, 0)` reads another player's (it fires `OnPublicSaveLoaded(nickname, slot, data, meta)`). Reading works signed in or not. Treat a visited save as untrusted input: it is whatever that player's game uploaded.
+
+**When things go wrong**, `OnCloudSaveFailed(slot, reason)` or `OnCloudLoadFailed(slot, reason)` fires (slot is `-1` when `ListCloudSaves()` failed). A cloud save failing never signs the player out, except when the server says the session itself is dead: then `OnSessionExpired` fires as usual. `Logout()` forgets which versions this device has seen, because the next sign-in may be a different account.
+
+Guide: [Cloud saves](https://docs.cheddaboards.com/concepts/cloud-saves).
 
 ---
 
@@ -365,8 +425,16 @@ Caps, time validation, and the suspicion log: [Anti-cheat](https://docs.cheddabo
 | `OnProfileLoaded` | `nickname, score, streak, achievements, playCount` | Profile data received |
 | `OnNicknameChanged` | `nickname` | Nickname updated |
 | `OnDisplayNameChanged` | `displayName` | Display name set or cleared (`""`); show this value, the server normalises it |
-| `OnDisplayNameError` | `error` | Display name rejected, or International names is off for this game |
-| `OnGameInfoLoaded` | `info` | `GetGameInfo()` answered; `InternationalNames` is set |
+| `OnDisplayNameError` | `error` | Display name rejected |
+| `OnGameInfoLoaded` | `info` | `GetGameInfo()` answered |
+| `OnCloudSaved` | `slot, meta` | Save reached the cloud |
+| `OnCloudLoaded` | `slot, data, meta` | `LoadCloud()` answered; `data` is `null` for an empty slot |
+| `OnCloudSavesListed` | `saves, limits` | `ListCloudSaves()` answered |
+| `OnCloudConflict` | `slot, localMeta, cloudMeta` | The cloud copy changed on another device; nothing was written. Answer with `ResolveCloudConflict()` |
+| `OnCloudSaveFailed` | `slot, reason` | Save or delete failed |
+| `OnCloudLoadFailed` | `slot, reason` | Load or list failed (`slot` is `-1` for a list) |
+| `OnCloudSaveDeleted` | `slot` | Slot deleted |
+| `OnPublicSaveLoaded` | `nickname, slot, data, meta` | `LoadPublicSave()` answered |
 | `OnArchivesListLoaded` | `scoreboardId, archives` | Archive list received |
 | `OnArchivedScoreboardLoaded` | `archiveId, config, entries` | Archived scoreboard data |
 
@@ -380,14 +448,20 @@ cb.HasAccount()          // true if logged in with a non-anonymous account
 cb.IsAnonymous()         // true if using anonymous auth
 cb.CanConnect()          // true if API key or session is set
 cb.GetNickname()         // current nickname ("" for unnamed anonymous — show "Guest")
-cb.GetDisplayName()      // display name ("" if none or International names is off)
+cb.GetDisplayName()      // display name ("" if none)
+cb.GetShownName()        // display name if set, otherwise nickname
 CheddaBoards.GetEntryName(entry) // display name or nickname for a board row
-cb.InternationalNames    // true if the game has International names on (after GetGameInfo())
 cb.GetHighScore()        // cached high score
 cb.GetBestStreak()       // cached best streak
 cb.GetPlayCount()        // cached play count
 cb.GetPlayerId()         // persistent device ID
 cb.GetAuthType()         // "anonymous", "google", "apple", ...
+
+cb.CloudSavesAvailable()   // true if the player has a linked account
+cb.IsCloudNewer(slot)      // after ListCloudSaves(): the cloud copy is one this device hasn't seen
+cb.HasCloudConflict(slot)  // an OnCloudConflict is waiting for ResolveCloudConflict()
+cb.GetCloudSaveMeta(slot)  // what this device last loaded or saved for the slot
+cb.GetCloudLimits()        // the game's limits from the last ListCloudSaves()
 
 cb.HasPendingDeviceCode()            // an unexpired device code is waiting for approval
 cb.GetDeviceUserCode()               // the code to show the player
